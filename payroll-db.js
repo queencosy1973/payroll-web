@@ -62,11 +62,11 @@ const PayrollDB = (function () {
     },
     {
       model: 'rc',
-      name: 'โซฟาเบดปรับนอน (rc/rcII/rch/rcn/rcw)',
+      name: 'โซฟาเบดปรับนอน (rc/rcII/rch/rcn/rcw/rcpm)',
       category: 'โซฟาเบด',
       upholsteryWage: 130,
       sewingWage: 20,
-      aliases: ['rc', 'rcii', 'rch', 'rcn', 'rcw', 'โซฟาเบด', 'เบดปรับนอน'],
+      aliases: ['rc', 'rcii', 'rch', 'rcn', 'rcw', 'rcpm', 'โซฟาเบด', 'โซฟาเบดกันน้ำ', 'เบดปรับนอน'],
       note: 'โซฟาเบดปรับนอนดึงกระดุม'
     },
     {
@@ -98,11 +98,11 @@ const PayrollDB = (function () {
     },
     {
       model: 'rs',
-      name: 'โซฟาเบดหัวกระดก (rs/rsII/rsh/rsn/rsw)',
+      name: 'โซฟาเบดหัวกระดก (rs/rsII/rsh/rsn/rsw/rspm)',
       category: 'โซฟาเบด',
       upholsteryWage: 120,
       sewingWage: 20,
-      aliases: ['rs', 'rsii', 'rsh', 'rsn', 'rsw', 'หัวกระดก'],
+      aliases: ['rs', 'rsii', 'rsh', 'rsn', 'rsw', 'rspm', 'หัวกระดก', 'โซฟาหัวกระดกกันน้ำ'],
       note: 'โซฟาเบดหัวกระดก'
     },
     {
