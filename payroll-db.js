@@ -5,7 +5,7 @@
 const PayrollDB = (function () {
   'use strict';
 
-  const APP_VERSION = 'v2.7';
+  const APP_VERSION = 'v2.8';
   const DEFAULT_APPROVER_PIN = '1973';
 
   const STORAGE_KEYS = {
@@ -1336,31 +1336,112 @@ ${workerContext}
   }
 
   // ===========================================================================
-  // PERSISTENT BROWSER INDEXEDDB IMAGE CACHE (Survives Ctrl+F5 without 5MB localStorage limits)
+  // PERSISTENT BROWSER INDEXEDDB CACHE (Images + Full Sheets — Zero 5MB localStorage Limit!)
   // ===========================================================================
   const IDB_NAME = 'qc_payroll_images_idb';
+  const IDB_VERSION = 2;
   const IDB_STORE = 'sheet_images';
+  const IDB_DATA_STORE = 'app_data';
+  const IDB_SHEETS_KEY = 'sheets_cache_v1';
   let idbPromise = null;
 
   function openImageIDB() {
     if (typeof indexedDB === 'undefined') return Promise.resolve(null);
     if (idbPromise) return idbPromise;
     idbPromise = new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      };
+      const guardTimer = setTimeout(() => done(null), 2500);
       try {
-        const req = indexedDB.open(IDB_NAME, 1);
+        const req = indexedDB.open(IDB_NAME, IDB_VERSION);
         req.onupgradeneeded = (e) => {
           const db = e.target.result;
           if (!db.objectStoreNames.contains(IDB_STORE)) {
             db.createObjectStore(IDB_STORE);
           }
+          if (!db.objectStoreNames.contains(IDB_DATA_STORE)) {
+            db.createObjectStore(IDB_DATA_STORE);
+          }
         };
-        req.onsuccess = (e) => resolve(e.target.result);
-        req.onerror = () => resolve(null);
+        req.onsuccess = (e) => {
+          clearTimeout(guardTimer);
+          const db = e.target.result;
+          db.onversionchange = () => {
+            try { db.close(); } catch (err) {}
+            idbPromise = null;
+          };
+          done(db);
+        };
+        req.onerror = () => {
+          clearTimeout(guardTimer);
+          done(null);
+        };
+        req.onblocked = () => {
+          clearTimeout(guardTimer);
+          done(null);
+        };
       } catch (e) {
-        resolve(null);
+        clearTimeout(guardTimer);
+        done(null);
       }
     });
     return idbPromise;
+  }
+
+  async function saveSheetsToIDB(sheetsList) {
+    if (!Array.isArray(sheetsList)) return;
+    try {
+      const db = await openImageIDB();
+      if (!db || !db.objectStoreNames.contains(IDB_DATA_STORE)) return;
+      const tx = db.transaction(IDB_DATA_STORE, 'readwrite');
+      tx.objectStore(IDB_DATA_STORE).put(sheetsList, IDB_SHEETS_KEY);
+    } catch (e) {}
+  }
+
+  async function getSheetsFromIDB() {
+    try {
+      const db = await openImageIDB();
+      if (!db || !db.objectStoreNames.contains(IDB_DATA_STORE)) return null;
+      return await new Promise((resolve) => {
+        const tx = db.transaction(IDB_DATA_STORE, 'readonly');
+        const req = tx.objectStore(IDB_DATA_STORE).get(IDB_SHEETS_KEY);
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : null);
+        req.onerror = () => resolve(null);
+      });
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function hydrateSheetsFromIDB() {
+    const idbSheets = await getSheetsFromIDB();
+    if (!Array.isArray(idbSheets) || idbSheets.length === 0) return false;
+    const current = getSavedSheets();
+    // Merge IDB cache with any in-memory sheets (keeping newer updatedAt)
+    const mergedMap = new Map();
+    for (const s of idbSheets) {
+      if (s && s.id) mergedMap.set(s.id, s);
+    }
+    for (const loc of current) {
+      if (!loc || !loc.id) continue;
+      const prev = mergedMap.get(loc.id);
+      const locTime = loc.updatedAt || loc.createdAt || '';
+      const prevTime = prev ? (prev.updatedAt || prev.createdAt || '') : '';
+      if (!prev || locTime >= prevTime) {
+        mergedMap.set(loc.id, loc);
+      }
+    }
+    const merged = deduplicateSheetsByWorkerAndDate(Array.from(mergedMap.values()), false);
+    if (merged.length > current.length) {
+      memorySheets = merged;
+      return true;
+    }
+    return false;
   }
 
   async function saveImageToIDB(sheetId, dataUrl) {
@@ -2034,26 +2115,40 @@ ${workerContext}
     if (!Array.isArray(sheets)) return;
     const deduped = deduplicateSheetsByWorkerAndDate(sheets, false);
     memorySheets = deduped;
+
+    // 1. Always persist every image + FULL sheet list into IndexedDB (unlimited quota, survives F5 / Ctrl+F5!)
+    const metaOnlyAll = deduped.map((s) => {
+      if (s && s.id && s.imageDataUrl && s.imageDataUrl.startsWith('data:image')) {
+        memoryImageCache.set(s.id, s.imageDataUrl);
+        saveImageToIDB(s.id, s.imageDataUrl);
+      }
+      return {
+        ...s,
+        imageDataUrl: (s && s.imageDataUrl && s.imageDataUrl.startsWith('data:image')) ? '' : (s?.imageDataUrl || '')
+      };
+    });
+    saveSheetsToIDB(metaOnlyAll);
+
+    // 2. Keep a fast localStorage cache without ever hitting the 5MB browser quota wall
     try {
-      // Persist every image into RAM + IndexedDB first, then slim older images in localStorage so it never exceeds 5MB
-      const slimmedForLocal = deduped.map((s, idx) => {
-        if (s && s.id && s.imageDataUrl && s.imageDataUrl.startsWith('data:image')) {
-          memoryImageCache.set(s.id, s.imageDataUrl);
-          saveImageToIDB(s.id, s.imageDataUrl);
-        }
-        if (idx >= 10 && s.imageDataUrl && s.imageDataUrl.startsWith('data:image')) {
-          return { ...s, imageDataUrl: '' };
-        }
-        return s;
-      });
-      localStorage.setItem(STORAGE_KEYS.SHEETS, JSON.stringify(slimmedForLocal));
+      if (metaOnlyAll.length <= 350) {
+        localStorage.setItem(STORAGE_KEYS.SHEETS, JSON.stringify(metaOnlyAll));
+      } else {
+        // When >350 sheets exist, cache the 220 newest sheets in localStorage for instant 0ms boot;
+        // full history loads from IndexedDB (~20ms) + paginated Supabase Cloud (~500ms)
+        const newestForQuickBoot = metaOnlyAll
+          .slice()
+          .sort((a, b) => (b.sheetDate || b.createdAt || '').localeCompare(a.sheetDate || a.createdAt || ''))
+          .slice(0, 220);
+        localStorage.setItem(STORAGE_KEYS.SHEETS, JSON.stringify(newestForQuickBoot));
+      }
     } catch (quotaErr) {
       try {
-        const metaOnly = deduped.map(s => ({
-          ...s,
-          imageDataUrl: (s.imageDataUrl && s.imageDataUrl.startsWith('data:image')) ? '' : s.imageDataUrl
-        }));
-        localStorage.setItem(STORAGE_KEYS.SHEETS, JSON.stringify(metaOnly));
+        const compactNewest = metaOnlyAll
+          .slice()
+          .sort((a, b) => (b.sheetDate || b.createdAt || '').localeCompare(a.sheetDate || a.createdAt || ''))
+          .slice(0, 100);
+        localStorage.setItem(STORAGE_KEYS.SHEETS, JSON.stringify(compactNewest));
       } catch (e) {}
     }
   }
@@ -2299,6 +2394,29 @@ ${workerContext}
     }
   }
 
+  // Paginated PostgREST fetcher (never truncates at Supabase's 1,000-row cap!)
+  async function fetchAllCloudRowsPaginated(baseFilterUrl, headers, pageSize = 500, timeoutMs = 15000) {
+    const allRows = [];
+    const maxPages = 200; // Up to 100,000 rows safely
+    for (let page = 0; page < maxPages; page++) {
+      const offset = page * pageSize;
+      const pageUrl = `${baseFilterUrl}&order=batch_id.asc&limit=${pageSize}&offset=${offset}`;
+      const res = await fetchWithTimeout(pageUrl, { headers }, timeoutMs);
+      if (!res.ok) {
+        throw new Error(`Supabase HTTP ${res.status} (page ${page + 1})`);
+      }
+      const pageRows = await res.json();
+      if (!Array.isArray(pageRows)) {
+        throw new Error('Invalid cloud response');
+      }
+      allRows.push(...pageRows);
+      if (pageRows.length < pageSize) {
+        break;
+      }
+    }
+    return allRows;
+  }
+
   // Pull & Merge all Config, Queue Photos, and Verified Job Sheets from Supabase Cloud
   async function syncFromCloud(isBackground = false) {
     if (isSyncingFromCloud) return { ok: false, busy: true };
@@ -2310,27 +2428,42 @@ ${workerContext}
     const cfg = getConfig();
     const sUrl = cfg.supabaseUrl || DEFAULT_SUPABASE_URL;
     const sKey = cfg.supabaseKey || DEFAULT_SUPABASE_KEY;
+    const authHeaders = {
+      'apikey': sKey,
+      'Authorization': `Bearer ${sKey}`
+    };
 
     try {
       const useIncremental = Boolean(isBackground && lastSuccessfulSyncIso);
       const syncStartTimeIso = new Date(Date.now() - 10000).toISOString();
-      let url = `${sUrl}/rest/v1/production_batches?source=in.(QC_PAYROLL_CONFIG,QC_PAYROLL_SHEET,QC_PAYROLL_QUEUE)&select=batch_id,source,items_json,updated_at,created_at&limit=1000`;
-      if (useIncremental) {
-        url += `&updated_at=gt.${encodeURIComponent(lastSuccessfulSyncIso)}`;
-      }
+      let rows = [];
+      let explicitConfigChecked = false;
+      let explicitConfigExists = false;
 
-      const res = await fetchWithTimeout(url, {
-        headers: {
-          'apikey': sKey,
-          'Authorization': `Bearer ${sKey}`
+      if (useIncremental) {
+        const incBaseUrl = `${sUrl}/rest/v1/production_batches?source=in.(QC_PAYROLL_CONFIG,QC_PAYROLL_SHEET,QC_PAYROLL_QUEUE)&select=batch_id,source,items_json,updated_at,created_at&updated_at=gt.${encodeURIComponent(lastSuccessfulSyncIso)}`;
+        rows = await fetchAllCloudRowsPaginated(incBaseUrl, authHeaders, 500, 12000);
+      } else {
+        // 1. Always fetch QC_PAYROLL_CONFIG_V1 in its own dedicated query so it can NEVER be cut off by sheet count
+        const cfgRes = await fetchWithTimeout(
+          `${sUrl}/rest/v1/production_batches?batch_id=eq.QC_PAYROLL_CONFIG_V1&select=batch_id,source,items_json,updated_at,created_at`,
+          { headers: authHeaders },
+          10000
+        );
+        if (!cfgRes.ok) {
+          throw new Error(`Supabase Config HTTP ${cfgRes.status}`);
         }
-      }, 8500);
-      if (!res.ok) {
-        throw new Error(`Supabase HTTP ${res.status}`);
-      }
-      const rows = await res.json();
-      if (!Array.isArray(rows)) {
-        throw new Error('Invalid cloud response');
+        const cfgRows = await cfgRes.json();
+        explicitConfigChecked = true;
+        if (Array.isArray(cfgRows) && cfgRows.length > 0) {
+          explicitConfigExists = true;
+          rows.push(...cfgRows);
+        }
+
+        // 2. Fetch ALL QC_PAYROLL_SHEET + QC_PAYROLL_QUEUE across ALL pages (500 rows/page, ordered by batch_id)
+        const sheetsBaseUrl = `${sUrl}/rest/v1/production_batches?source=in.(QC_PAYROLL_SHEET,QC_PAYROLL_QUEUE)&select=batch_id,source,items_json,updated_at,created_at`;
+        const paginatedRows = await fetchAllCloudRowsPaginated(sheetsBaseUrl, authHeaders, 500, 15000);
+        rows.push(...paginatedRows);
       }
 
       consecutiveSyncFailures = 0;
@@ -2427,7 +2560,7 @@ ${workerContext}
         if (localCfg.geminiApiKey && !cloudConfigRow.geminiApiKey) {
           pushConfigAndMappingsToCloud().catch(() => {});
         }
-      } else if (!useIncremental) {
+      } else if (!useIncremental && explicitConfigChecked && !explicitConfigExists) {
         pushConfigAndMappingsToCloud().catch(() => {});
       }
 
@@ -2783,6 +2916,7 @@ ${workerContext}
     createSampleBlaiMornSheet,
     getSavedSheets,
     saveSheets,
+    hydrateSheetsFromIDB,
     upsertSheet,
     approveSheetsBatch,
     createSheetSnapshot,

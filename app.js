@@ -27,7 +27,7 @@
   // ===========================================================================
   // INITIALIZATION
   // ===========================================================================
-  document.addEventListener('DOMContentLoaded', () => {
+  document.addEventListener('DOMContentLoaded', async () => {
     initTabs();
     initConfigAndApiUI();
     initMappingTablesUI();
@@ -39,6 +39,10 @@
     initCloudSyncUI();
 
     refreshAllViews();
+    if (typeof PayrollDB.hydrateSheetsFromIDB === 'function') {
+      const hydrated = await PayrollDB.hydrateSheetsFromIDB();
+      if (hydrated) refreshAllViews();
+    }
     PayrollDB.syncFromCloud(false);
   });
 
